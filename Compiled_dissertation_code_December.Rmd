@@ -1,0 +1,1579 @@
+---
+title: "Hep C Transmission Dissertation Code - Trimmed from full working code"
+author: "Jemima Baum"
+date: "2026-11-20"
+output: html_document
+---
+
+
+
+# Make sure data exploration code aligns with the exploration presentation (powerpoint) that was discussed and shared with Ewan & Tesfa in June 2026.
+- done
+
+##  On another thought, I would rather use the follow HCV model (with altered initial conditions and one altered parameter) instead of the previous HCV model. Use the model below to inform the Rstan calibration entirely. Generate the Rstan calibration code that only estimate beta_inj, beta_n and tau_t
+- done
+
+# check final alpha value matches dissertation
+- done
+
+# outline What has changed between model .3 and .4 structurally
+- done
+
+# check model 4.3 (code lines 155-860) v. 4.4 (code lines 560-860) for the difference and comment this
+- done
+
+# remove unused libraries
+- done (mostly)
+
+# remove work that I have copy pasted in for easy viewing
+- done
+
+# remove warbling comments and weird iterations of code that were NOT hand-calibration or I do NOT explain what I was trying to do, before arriving at final version 
+- done
+
+Still needs doing:
+# add scenario analyses code
+
+# comment about the unsuitability of tPAF and that I tried to apply A. Trickey's method to the model outputs but was unable to define what it would mean - or rather unable to see the value of adding it to the model projections. why? because I thought there was too many uncertain conditions (unknown parameters and uncomprable situation to Trickey's - revisit that paper - yikes.)
+
+# include outputs like calibration outputs in this file or seperate file for E.C
+
+
+
+
+#######################################################################################################
+---
+title: "Try_3_HCV_Model"
+author: "Jemima Baum"
+date: "2026-06-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Load/setup libraries
+```{r}
+library(mgcv) #GAMs
+library(fitdistrplus) #distribution fitting
+library(ggpubr) #ggarrange
+library(sandwich) #robust SEs
+library(lmtest) #coeftest
+library(dplyr)
+```
+
+```{r}
+data_raw <- read.csv("Copy of Kenya_PWID_data_for_HCV_model.csv")
+glimpse(data_raw)
+```
+
+Data cleaning
+```{r}
+pwid_data <- data_raw %>%
+  janitor::clean_names()
+
+pwid_data <- pwid_data %>%
+  as_tibble()
+
+pwid_data <- pwid_data %>%
+  mutate(age_of_initiation= na_if(age_of_initiation, "no response"),
+         age_of_initiation= as.numeric(age_of_initiation))
+
+pwid_data <- pwid_data %>%
+  mutate(age= as.numeric(age))
+```
+
+```{r}
+pwid_data <- pwid_data %>%
+  mutate(ever_received_treatment_for_hcv= na_if(ever_received_treatment_for_hcv, "no response"),
+         ever_received_treatment_for_hcv= as.character(ever_received_treatment_for_hcv))
+```
+
+```{r}
+pwid_data <- pwid_data %>%
+  mutate(approx_years_injecting = age - age_of_initiation)
+```
+
+```{r}
+pwid_summary <- pwid_data %>%
+  group_by(year) %>%
+  summarise(n=n(), ever_treated= mean(ever_received_treatment_for_hcv == "1", na.rm=TRUE)*100,
+    hcv_prev= mean(hcv_positive == 1, na.rm=TRUE) * 100)
+```
+
+```{r}
+#To convert columns with the values "Yes"/"No" to binary 0 / 1
+pwid_data <- pwid_data %>%
+  mutate(injected_in_last_30_days = case_when(
+      str_to_lower(injected_in_last_30_days) == "yes"~ 1,
+      str_to_lower(injected_in_last_30_days) == "no"~ 0,
+      TRUE ~ NA_real_),
+    ever_received_treatment_for_hcv = case_when(
+      str_to_lower(ever_received_treatment_for_hcv) == "yes"~ 1,
+      str_to_lower(ever_received_treatment_for_hcv) == "no"~ 0,
+      TRUE ~ NA_real_))
+glimpse(pwid_data)
+```
+
+```{r}
+#PWID HCV Prevalence from Excel file (2015 - 2024) graphed
+#2022-2024 from same study so grouped
+pwid_prev_year <- pwid_data %>%
+  group_by(year) %>%
+  summarise(n=n(), hcv_prev=mean(hcv_positive, na.rm=TRUE), hcv_se=sqrt(hcv_prev*(1-hcv_prev)/n)) %>%
+  mutate(group=ifelse(year %in% 2022:2024,"2023",as.character(year))) %>%
+  group_by(group) %>%
+  reframe(year=as.numeric(group), n=sum(n), hcv_prev=mean(hcv_prev), hcv_se=sqrt(hcv_prev*(1 -hcv_prev)/n)) %>%
+  arrange(year)
+pwid_prev_year <- head(pwid_prev_year, -2)
+
+ggplot(pwid_prev_year,aes(x=year, y=hcv_prev))+
+  geom_point(size=3, colour="firebrick") + geom_line(colour="firebrick", linewidth=1) +
+  geom_errorbar(aes(ymin=hcv_prev-1.96*hcv_se, ymax=hcv_prev + 1.96*hcv_se), width=0.2, colour="grey40")+ scale_y_continuous(labels = scales::percent_format(accuracy=1)) + scale_x_continuous(breaks=2015:2024)+
+  labs(title= "HCV Prevalence in PWID (2015–2024)",x="Year",y="HCV Prevalence (%)") +theme_minimal(base_size=14)
+
+#Later on corrected for respond-driven sampling. *Ask Ewan (referral-driven, snowball)
+#Drop-in centers - OAT, NSP, check if received HCV treatment?
+```
+
+```{r}
+summary <- pwid_data %>%
+  summarise(n= n(), 
+    median_age= median(age, na.rm=TRUE),
+    mean_age= mean(age, na.rm=TRUE),
+    median_injecting_age= median(age_of_initiation, na.rm=TRUE),
+    prop_hcv= mean(hcv_positive, na.rm=TRUE),
+    prop_hiv= mean(hiv_positive, na.rm=TRUE),
+    mean_years_injecting= mean(approx_years_injecting, na.rm=TRUE),
+    prop_injected_last_30= mean(injected_in_last_30_days, na.rm=TRUE),
+    prop_ever_hcv_treat= mean(ever_received_treatment_for_hcv, na.rm=TRUE))
+print(summary)
+```
+
+```{r}
+ggplot(pwid_summary, aes(x=year))+
+  geom_line(aes(y= hcv_prev, colour= "HCV prevalence (%)"), linewidth=1.2)+
+  geom_point(aes(y= hcv_prev,colour= "HCV prevalence (%)"), size=2.5)+
+  scale_colour_manual(values=c("HCV prevalence (%)"="firebrick"))+
+  scale_y_continuous(name="HCV prevalence (%)")+
+  labs(title="PWID:HCV Prevalence Over Time",x="Year",colour=NULL) +theme_minimal(base_size = 14)
+```
+
+
+
+
+---
+title: "HCV Model 4.3"
+author: "Jemima Baum"
+date: "2026-07-10"
+output: html_document
+---
+
+## Model 4.3 was not my final model structure. I have just included it here for completeness. 
+## Model 4.4 treats the Tx_H and Tx_L states as very slightly infectious (5% of the reinfection parame of I_H or I_L), representing the possibility of treatment failure and reinfection within these states.
+# Model 4.4 also: has different beta's and p_clear values; runs over a longer time period; and accounts for the reality re-treatment (not therapy-specific) in the ODEs (tau*Ip_#).
+
+
+p_clear is the probability of spontaneous clearance after infection
+
+τ(t) is the time-varying rate of starting DAA treatment/therapy
+
+treatment-duration is represented bu the movement from Tx to post-treatment state T_H/T_L
+
+alpha is the movement into the PWID population 
+
+theta is the movement out of the PWID population
+
+μ (mu) is the background mortality, with different multipliers for PWID/non-PWID and disease/treatment
+
+##################################################################################################
+
+# Basic time-varying tau function 
+# The original function
+tau_fun <- function(t){
+  year <- 1995 + t
+  tau_max <- 0.2
+  tau <- tau_max / (1 + exp(-0.7 * (year - 2022)))
+  if(year < 2018) tau <- 0
+  if(year >= 2020 & year < 2022) tau <- 0.30 * tau
+  tau}
+  
+# COVID MODIFIER VERSION
+# The changed function - scales down for covid lockdown during 2020-2021 (inclusive)
+tau_postDAA <- 0.2
+tau_fun <- function(t) {
+  year <- 1995 + t
+  if (year < 2017) {return(0)} 
+  else if (year < 2020) {return(tau_postDAA * (year - 2017) / 3)}   # Reflecting realistically gradual treatment introduction from 2017->2019
+  else if (year < 2022) {return(tau_postDAA * 0.50)}                # Temporary COVID-lockdown-related reduction from 2020–>2021
+   else {return(tau_postDAA)}}                                       # Reflecting expansion from 2022
+
+# DAA was introduced during the secondhalf of 2017, so I corrected the function to include 2017
+# and experimented with how the HCV prevalence rate & ever treated rate looked when I used a different Covid period calculation
+tau_postDAA <- 0.2
+tau_fun <- function(t) {
+  year <- 1995 + t
+  if (year < 2017) {return(0)} 
+  else if (year < 2020) {return(tau_postDAA * (year - 2017) / 3)}
+  else {return(tau_postDAA)}} # Rapid expansion from 2020 onward
+
+# TWO STAGE SCALE UP VERSION 
+tau_fun <- function(t){
+  year <- 1995 + t
+  tau <- 0.2
+  if(year < 2018) tau <- 0
+  if(year >= 2020 & year < 2022) tau <- 0.70 * tau     # Limited stage - reflect reduced transmission (0.7x  vs. the earlier )
+  tau}                                                 # Full adoption of DAA therapy
+
+# CHOSE TO USE THIS VERSION
+# Reflecting a gradual increase in treatment initiation between 2018 and 2023. No Covid-lockdown-specific reduction. 
+tau_fun <- function(t) { 
+  year <- 1995 + t 
+  if (year < 2017) {return(0)} 
+  if (year >= 2023) {return(0.02)} 
+  0.02 * (year - 2017) / 5 }
+
+
+######################################################################################################
+
+```{r}
+tau_fun <- function(t) { 
+  year <- 1995 + t 
+  if (year < 2017) return(0) 
+  if (year >= 2023) return(0.02) 
+  0.02 * (year - 2017)/5 }
+
+kenya_cbr <- c(
+  `1995`=40.831,`1996`=40.632,`1997`=40.541,`1998`=40.617,
+  `1999`=40.327,`2000`=40.238,`2001`=40.188,`2002`=39.938,
+  `2003`=39.459,`2004`=39.100,`2005`=38.783,`2006`=38.492,
+  `2007`=38.299,`2008`=37.851,`2009`=37.169,`2010`=36.266,
+  `2011`=35.009,`2012`=33.674,`2013`=32.427,`2014`=31.542,
+  `2015`=30.908,`2016`=30.202,`2017`=29.602,`2018`=29.037,
+  `2019`=28.226,`2020`=27.782,`2021`=27.611,`2022`=27.342,
+  `2023`=27.106,`2024`=26.968)
+
+nu_fun <- function(t,N_L){
+  year <- 1995+t
+  cbr <- approx(as.numeric(names(kenya_cbr)),kenya_cbr,
+                xout=year,rule=2)$y
+  (cbr/1000)*N_L}
+
+kenya_cdr <- c(`1995`=10.292, `1996`=10.376, `1997`=10.383,
+  `1998`=10.310, `1999`=10.109, `2000`=9.942,
+  `2001`=9.709, `2002`=9.535, `2003`=9.203,
+  `2004`=8.893, `2005`=8.600, `2006`=8.323,
+  `2007`=8.142, `2008`=7.886, `2009`=7.631,
+  `2010`=7.424, `2011`=7.275, `2012`=7.208,
+  `2013`=7.175, `2014`=7.149, `2015`=7.140,
+  `2016`=7.169, `2017`=7.126, `2018`=7.186,
+  `2019`=7.294, `2020`=7.937, `2021`=8.124,
+  `2022`=7.212, `2023`=7.211, `2024`=7.180)
+
+mu_fun <- function(t){year <- 1995+t
+  cdr <- approx(x= as.numeric(names(kenya_cdr)), 
+                y= as.numeric(kenya_cdr), 
+                xout= year, rule=2)$y 
+  cdr/1000}
+
+masters_ode <- function(t,state,parameters){
+  with(as.list(c(state,parameters)),{
+    N_H <- S_H + C_H + I0_H + Tx_H + T_H + Ip_H
+    N_L <- S_L + C_L + I0_L + Tx_L + T_L + Ip_L
+    if(N_H <=0) N_H <-1
+    if(N_L <=0) N_L <-1
+    N_total <-N_H+N_L
+
+    tau_t <- tau_fun(t)
+    nu_t <- nu_fun(t,N_L)
+    mu_target <- mu_fun(t)
+    
+    # Mortality weights #
+    # Population-weighted relative mortality multiplier
+    weighted_multiplier <- (1.000*S_L + 1.000*C_L + 1.250*I0_L + 1.250*Tx_L + 1.250*T_L + 1.125*Ip_L+ 2.500*S_H + 2.500*C_H + 3.125*I0_H + 3.125*Tx_H + 3.125*T_H +2.875*Ip_H) /N_total
+    mu_base <- mu_target/weighted_multiplier   # Re-scale baseline mortality to make weighted average mortality = World Bank CDR
+
+# Compartment varying mortality 
+    mu_S_L_t  <- 1.000 * mu_base
+    mu_C_L_t  <- 1.000 * mu_base
+    mu_I0_L_t <- 1.250 * mu_base
+    mu_Tx_L_t <- 1.250 * mu_base
+    mu_T_L_t  <- 1.250 * mu_base
+    mu_Ip_L_t <- 1.125 * mu_base
+
+    mu_S_H_t  <- 2.500 * mu_base
+    mu_C_H_t  <- 2.500 * mu_base
+    mu_I0_H_t <- 3.125 * mu_base
+    mu_Tx_H_t <- 3.125 * mu_base
+    mu_T_H_t  <- 3.125 * mu_base
+    mu_Ip_H_t <- 2.875 * mu_base
+    
+    beta_PWID <- beta_n + beta_inj
+
+    N_H <- S_H+C_H+I0_H+Tx_H+T_H+Ip_H
+    N_L <- S_L+C_L+I0_L+Tx_L+T_L+Ip_L
+
+    lambda_H <- (beta_n+beta_inj)*(I0_H+Ip_H)/N_H +
+                beta_n*(I0_L+Ip_L)/N_L
+
+    lambda_L <- beta_n*(I0_H+Ip_H)/N_H +
+                beta_n*(I0_L+Ip_L)/N_L
+
+    dS_H <- alpha*S_L -
+            lambda_H*S_H -
+            theta*S_H -
+            mu_S_H_t*S_H
+
+    dC_H <- p_clear*lambda_H*S_H -
+            (1-p_clear)*lambda_H*C_H -
+            mu_C_H_t*C_H
+
+    dI0_H <- (1-p_clear)*lambda_H*S_H +
+             (1-p_clear)*lambda_H*C_H -
+             tau_t*I0_H -
+             mu_I0_H_t*I0_H
+
+    dTx_H <- tau_t*I0_H -
+             sigma_T*Tx_H -
+             mu_Tx_H_t*Tx_H
+
+    dT_H <- p_clear*0 +
+            sigma_T*Tx_H -
+            lambda_H*T_H -
+            mu_T_H_t*T_H +
+            alpha*T_L -
+            theta*T_H
+
+    dIp_H <- lambda_H*T_H -
+             tau_t*Ip_H -
+             mu_Ip_H_t*Ip_H
+
+    dS_L <- nu_t-
+            lambda_L*S_L-
+            theta*0 +
+            theta*S_H -
+            alpha*S_L- 
+            mu_S_L_t*S_L
+
+    dC_L <- p_clear*lambda_L*S_L -
+            (1-p_clear)*lambda_L*C_L -
+            mu_C_L_t*C_L
+
+    dI0_L <- (1-p_clear)*lambda_L*S_L +
+             (1-p_clear)*lambda_L*C_L -
+             tau_t*I0_L -
+             mu_I0_L_t*I0_L
+
+    dTx_L <- tau_t*I0_L -
+             sigma_T*Tx_L -
+             mu_Tx_L_t*Tx_L
+
+    dT_L <- sigma_T*Tx_L -
+            lambda_L*T_L -
+            mu_T_L_t*T_L +
+            theta*T_H-
+            alpha*T_L
+
+    dIp_L <- lambda_L*T_L -
+             tau_t*Ip_L -
+             mu_Ip_L_t*Ip_L
+
+    list(c(dS_H,dC_H,dI0_H,dTx_H,dT_H,dIp_H,
+           dS_L,dC_L,dI0_L,dTx_L,dT_L,dIp_L),
+         mu_base = mu_base,
+      mu_target = mu_target,
+      weighted_multiplier = weighted_multiplier,
+
+      mu_S_H_t = mu_S_H_t,
+      mu_C_H_t = mu_C_H_t,
+      mu_I0_H_t = mu_I0_H_t,
+      mu_Tx_H_t = mu_Tx_H_t,
+      mu_T_H_t = mu_T_H_t,
+      mu_Ip_H_t = mu_Ip_H_t,
+
+      mu_S_L_t = mu_S_L_t,
+      mu_C_L_t = mu_C_L_t,
+      mu_I0_L_t = mu_I0_L_t,
+      mu_Tx_L_t = mu_Tx_L_t,
+      mu_T_L_t = mu_T_L_t,
+      mu_Ip_L_t = mu_Ip_L_t)})}
+
+# The commented numbers in parameters are the combination of values tried previously - e.g. beta_inj=0.092 and beta_n=0.012 was tried previously together.
+parameters <- c(
+  beta_inj= 0.092,#0.078, #0.092
+  beta_n= 0.012,  #0.016, #0.012
+  p_clear= 0.4,
+  alpha= 0.0000958, #0.000108, #0.00010, #0.000108
+  theta= 0.1678872, #0.1679, #0.1678872
+  sigma_T= 4.333333)
+
+N_total0 <- 26601751  # This is sourced from World Bank Data annual population estimates: https://data.worldbank.org/indicator/SP.POP.TOTL?locations=KE&
+N_H0 <- 14950    # for 13% PWID HCV prevalence
+N_L0 <- N_total0 - N_H0  # for 1% GP HCV prevalence
+
+#S_H0 <- 12738   # reduced from 12988
+#C_H0 <- 566     # increased from 466
+#I0_H0 <- 1749   # increased from 1599
+
+S_H0 <- 12949  #12992  ##13038      #12988 #13038                                                      
+C_H0 <- 451    #453    ##454    #466 #454                                                              
+I0_H0 <- 1550   ##1555   ##1561         #1599 #1561                                                                
+Tx_H0 <- 0
+T_H0 <- 0
+Ip_H0 <- 0
+S_L0 <- 26320934                                                             
+C_L0 <- 66467                                                                  
+I0_L0 <- 199400                                                             
+Tx_L0 <- 0
+T_L0 <- 0
+Ip_L0 <- 0
+
+state <- c(S_H=S_H0,C_H=C_H0,I0_H=I0_H0,Tx_H=Tx_H0,T_H=T_H0,Ip_H=Ip_H0, S_L=S_L0,C_L=C_L0,I0_L=I0_L0,Tx_L=Tx_L0,T_L=T_L0,Ip_L=Ip_L0)
+times <- seq(0,36,by=0.1)
+out <- deSolve::ode(y= state,times= times,func= masters_ode,parms= parameters,method="lsoda")
+out2 <- as.data.frame(out) 
+
+# MODEL OUTPUTS - KEY OUTPUTS
+out2 <- out2 %>%
+  mutate(N_H= S_H + C_H + I0_H + Tx_H + T_H + Ip_H, N_L = S_L + C_L + I0_L + Tx_L + T_L + Ip_L, 
+         N_total= N_H + N_L, 
+         year= 1995 + time,
+         pct_PWID= N_H/N_total *100,
+
+    pct_HCV_PWID = (C_H + I0_H + Tx_H + T_H + Ip_H) / N_H *100,   # Anti-HCV antibody prevalence in PWID. # Tx is an antibody-positive compartment because infection occurred
+    
+    # Anti-HCV antibody prevalence in the general population 
+    pct_HCV_GP = (C_L + I0_L + Tx_L + T_L + Ip_L) / N_L * 100,
+
+    # Currently treated/on treatment 
+    pct_PWID_currently_treated = Tx_H / N_H *100,
+
+    # Completed treatment (or SVR) and not HCV infected/
+    pct_PWID_treated = T_H / N_H * 100,
+
+    # Ever entered treatment (cumulative over time)
+    pct_PWID_ever_treated = (Tx_H + T_H + Ip_H) / N_H * 100)
+
+    out2 %>%
+     filter(year %in% c(1995, 2000, 2005, 2010, 2015, 2020, 2024, 2030, 2031)) %>%
+     select(year, N_H, N_L, N_total)
+
+    out2 <-  out2 %>%
+     mutate(deaths=
+      mu_S_H_t *S_H +
+      mu_C_H_t *C_H +
+      mu_I0_H_t *I0_H +
+      mu_Tx_H_t *Tx_H +
+      mu_T_H_t *T_H +
+      mu_Ip_H_t *Ip_H +
+      mu_S_L_t *S_L +
+      mu_C_L_t *C_L +
+      mu_I0_L_t *I0_L +
+      mu_Tx_L_t **Tx_L +
+      mu_T_L_t *T_L +
+      mu_Ip_L_t *Ip_L,
+        model_cdr= deaths / N_total)
+    
+    out2 %>%
+    filter(year %in%
+    c(1995,1998,2002,2005,2009,2012,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024)) %>%
+    select(year, model_cdr)  # to match it to the World Bank population estimates
+
+# 2023 OUTPUT
+final_2023 <-out2[which.min(abs(out2$time - 28)),]   # because model started from the year 1995
+final_outputs_2023 <- final_2023 %>%
+  select(year,time,N_H, N_L, N_total, pct_PWID, pct_HCV_PWID, pct_HCV_GP, pct_PWID_currently_treated, pct_PWID_treated, pct_PWID_ever_treated)
+print(final_outputs_2023)
+
+# Model's HCV prevalence
+ode_prev1 <- out2 %>%
+  transmute(year,prev_H= (C_H + I0_H + Tx_H + T_H + Ip_H)/N_H, 
+            prev_L= (C_L + I0_L + Tx_L + T_L + Ip_L)/N_L)
+
+model_pwid <- ode_prev1 %>%
+  transmute(year, hcv_prev= prev_H*100, source="PWID model")
+
+# FROM EMPIRICAL PWID DATA
+pwid_empirical <- data.frame(year=c(2015, 2023),
+  prevalence=c(0.1737033, 0.1791341),
+  SE=c(0.009304215, 0.006974390)) %>%
+  mutate(hcv_prev= prevalence *100,
+    ci_lower= (prevalence - 1.96 *SE) *100,
+    ci_upper= (prevalence + 1.96 *SE) *100,
+    source="PWID empirical")
+
+# EMPIRICAL EVIDENCE VS. THE MODEL OVER TIME PLOT
+ggplot() +geom_errorbar(data=pwid_empirical, aes(x=year, ymin= ci_lower, ymax= ci_upper), width=0.20, linewidth=0.8)+
+  geom_point(data= pwid_empirical, aes(x= year, y= hcv_prev), size=3)+
+  geom_line(data= pwid_empirical, aes(x= year, y= hcv_prev), linetype="dashed", linewidth=0.8)+
+  geom_line(data=model_pwid, aes(x= year,y= hcv_prev), linewidth=1.2)+
+  scale_x_continuous(limits= c(1995, 2031), breaks= seq(1995, 2031, by=1))+
+  scale_y_continuous("PWID HCV antibody prevalence %)")+
+  labs(title="PWID HCV Antibody Prevalence: Empirical vs. Model Data", x="Year")+ theme_minimal(base_size=14)+ theme(axis.text.x=element_text(angle=90, vjust=0.5, hjust=1))
+
+# PWID POPULATION 
+# TO COMPARE WITH THE WORLD BANK POPULATION YEARLY ESTIMATES
+# Compared manually in an Excel spreadsheet 
+ggplot(out2, aes(x=year, y=N_H)) + 
+  geom_line(linewidth=1.2) +
+  labs(title="Modelled PWID Population Per Year in Kenya", x="Year",y="PWID Population" )+
+  theme_minimal(base_size=14)
+
+# PWID RECEIVING TREATMENT
+ggplot(out2,aes(x=year, y=pct_PWID_ever_treated)) + geom_line(linewidth=1.2) +
+  labs(title= "Modelled PWID Who Were Ever HCV Treated", x="Year", y="Ever treated(%)") +
+  theme_minimal(base_size=14)
+
+```
+
+
+
+
+---
+title: "HCV Model 4.4"
+author: "Jemima Baum"
+date: "2026-07-12"
+output: html_document
+---
+
+```{r}
+
+# Same as Model 4.3
+tau_fun <- function(t) { 
+  year <- 1995 + t 
+  if (year < 2017) return(0) 
+  if (year >= 2023) return(0.02) 
+  0.02 * (year - 2017)/5 }
+
+# Same
+kenya_cbr <- c(
+  `1995`=40.831,`1996`=40.632,`1997`=40.541,`1998`=40.617,
+  `1999`=40.327,`2000`=40.238,`2001`=40.188,`2002`=39.938,
+  `2003`=39.459,`2004`=39.100,`2005`=38.783,`2006`=38.492,
+  `2007`=38.299,`2008`=37.851,`2009`=37.169,`2010`=36.266,
+  `2011`=35.009,`2012`=33.674,`2013`=32.427,`2014`=31.542,
+  `2015`=30.908,`2016`=30.202,`2017`=29.602,`2018`=29.037,
+  `2019`=28.226,`2020`=27.782,`2021`=27.611,`2022`=27.342,
+  `2023`=27.106,`2024`=26.968)
+
+# Same
+#check if this assumes birth rate is applied to only the GP population 
+nu_fun <- function(t,N_L) {
+  year <- 1995+t
+  cbr <- approx(as.numeric(names(kenya_cbr)),kenya_cbr,
+                xout=year,rule=2)$y
+  (cbr/1000)*N_L}
+
+# Same
+kenya_cdr <- c(`1995`=10.292, `1996`=10.376, `1997`=10.383,
+  `1998`=10.310, `1999`=10.109, `2000`=9.942,
+  `2001`=9.709, `2002`=9.535, `2003`=9.203,
+  `2004`=8.893, `2005`=8.600, `2006`=8.323,
+  `2007`=8.142, `2008`=7.886, `2009`=7.631,
+  `2010`=7.424, `2011`=7.275, `2012`=7.208,
+  `2013`=7.175, `2014`=7.149, `2015`=7.140,
+  `2016`=7.169, `2017`=7.126, `2018`=7.186,
+  `2019`=7.294, `2020`=7.937, `2021`=8.124,
+  `2022`=7.212, `2023`=7.211, `2024`=7.180)
+
+# Same
+mu_fun <- function(t){year <- 1995+t
+  cdr <- approx(x= as.numeric(names(kenya_cdr)), 
+                y= as.numeric(kenya_cdr), 
+                xout= year, rule=2)$y 
+  cdr/1000}
+
+masters_ode <- function(t,state,parameters){
+  with(as.list(c(state,parameters)),{
+    N_H <- S_H + C_H + I0_H + Tx_H + T_H + Ip_H
+    N_L <- S_L + C_L + I0_L + Tx_L + T_L + Ip_L
+    if(N_H <=0) N_H <-1
+    if(N_L <=0) N_L <-1
+    N_total <-N_H+N_L
+
+    tau_t <- tau_fun(t)
+    nu_t <- nu_fun(t, N_L)
+    mu_target <- mu_fun(t)
+    
+    # Mortality weights #
+    # Population-weighted relative mortality multiplier
+    weighted_multiplier <- (1.000*S_L + 1.000*C_L + 1.250*I0_L + 1.250*Tx_L + 1.250*T_L + 1.125*Ip_L + 2.500*S_H + 2.500*C_H + 3.125*I0_H + 3.125*Tx_H + 3.125*T_H + 2.875*Ip_H) /N_total
+    mu_base <- mu_target /weighted_multiplier  # Re-scale baseline mortality to make weighted average mortality = World Bank CDR
+
+    mu_S_L_t <- 1.000 * mu_base
+    mu_C_L_t <- 1.000 * mu_base
+    mu_I0_L_t <- 1.250 * mu_base
+    mu_Tx_L_t <- 1.250 * mu_base
+    mu_T_L_t <- 1.250 * mu_base
+    mu_Ip_L_t <- 1.125 * mu_base
+
+    mu_S_H_t <- 2.500 * mu_base
+    mu_C_H_t <- 2.500 * mu_base
+    mu_I0_H_t <- 3.125 * mu_base
+    mu_Tx_H_t <- 3.125 * mu_base
+    mu_T_H_t <- 3.125 * mu_base
+    mu_Ip_H_t <- 2.875 * mu_base
+    
+    beta_PWID <- beta_n + beta_inj
+
+    
+    lambda_H <- (beta_n+beta_inj)*(I0_H+(0.05*Tx_H)+Ip_H)/N_H +
+            beta_n*(I0_L+0.05*Tx_L+Ip_L)/N_L                     
+
+    lambda_L <- beta_n*(I0_H+(0.05*Tx_H)+Ip_H)/N_H +
+            beta_n*(I0_L+0.05*Tx_L+Ip_L)/N_L
+
+    dS_H <- alpha*S_L-lambda_H*S_H-theta*S_H-mu_S_H_t*S_H   
+
+    dC_H <- p_clear*lambda_H*S_H -      # spontaneous clearerance from S_H
+            (1-p_clear)*lambda_H*C_H -   # infection of those who had cleared (C_H)
+            mu_C_H_t*C_H                  # death rate 
+    
+    dI0_H <- (1-p_clear)*lambda_H*S_H +    # direct infection from S_H
+             (1-p_clear)*lambda_H*C_H -    # rate at which those (who previously cleared infection) get infected 
+             tau_t*I0_H -      # rate at which infected start treatment 
+             mu_I0_H_t*I0_H     # death rate 
+    
+    dTx_H <- tau_t*I0_H +      # those who have not yet started treatment
+            tau_t*Ip_H +       # those who have had treatment (previously infected)
+            alpha * Tx_L-            # rate at which   
+            sigma_T*Tx_H -          # rate of treatment completion 
+            theta * Tx_H -          # rate at which PWID cease injecting (cessation rate)
+            mu_Tx_H_t*Tx_H        # rate of death among PWID
+    
+    dT_H <- sigma_T * Tx_H
+      + alpha * T_L            # rate at which general pop (GP) start injecting drugs to compartment 
+      - lambda_H * T_H      # rate of reinfection 
+      - theta * T_H           # rate at which PWID cease injecting (cessation rate)
+      - mu_T_H_t * T_H
+    
+    dIp_H <- lambda_H*T_H -
+             tau_t*Ip_H -
+             mu_Ip_H_t*Ip_H
+
+    
+    dS_L <- nu_t-lambda_L*S_L +
+            theta*S_H-alpha*S_L-mu_S_L_t*S_L
+
+    dC_L <- p_clear*lambda_L*S_L -
+            (1-p_clear)*lambda_L*C_L -
+            mu_C_L_t*C_L
+
+    dI0_L <- (1-p_clear)*lambda_L*S_L +
+             (1-p_clear)*lambda_L*C_L -
+             tau_t*I0_L -
+             mu_I0_L_t*I0_L
+
+    dTx_L <- tau_t * I0_L          # from untreated infected GP
+        + tau_t * Ip_L         # from treatment-history GP (reinfected, now re-treated)
+        + theta * Tx_H        # cessation in from PWID on treatment
+        - alpha * Tx_L        # initiation out to PWID
+        - sigma_T * Tx_L      # treatment completion to SVR
+        - mu_Tx_L_t * Tx_L
+
+    dT_L <- sigma_T * Tx_L
+      + theta * T_H      # cessation in from PWID SVR
+      - lambda_L * T_L  # reinfection to Ip_L
+      - alpha * T_L    # initiation out to PWID
+      - mu_T_L_t * T_L
+
+    dIp_L <- lambda_L * T_L     # reinfection of GP SVR
+        - tau_t * Ip_L        # re-treatment initiation to Tx_L
+        - mu_Ip_L_t * Ip_L
+
+    list(c(dS_H,dC_H,dI0_H,dTx_H,dT_H,dIp_H,
+           dS_L,dC_L,dI0_L,dTx_L,dT_L,dIp_L),
+         mu_base = mu_base,
+      mu_target = mu_target,
+      weighted_multiplier = weighted_multiplier,
+
+      mu_S_H_t= mu_S_H_t,
+      mu_C_H_t= mu_C_H_t,
+      mu_I0_H_t= mu_I0_H_t,
+      mu_Tx_H_t= mu_Tx_H_t,
+      mu_T_H_t= mu_T_H_t,
+      mu_Ip_H_t= mu_Ip_H_t,
+
+      mu_S_L_t= mu_S_L_t,
+      mu_C_L_t= mu_C_L_t,
+      mu_I0_L_t= mu_I0_L_t,
+      mu_Tx_L_t= mu_Tx_L_t,
+      mu_T_L_t= mu_T_L_t,
+      mu_Ip_L_t= mu_Ip_L_t)})}
+
+
+parameters <- c(
+  #beta_inj= 0.082,  ##0.079, #0.088, #0.091,    #0.0915,     #0.092,
+  #beta_n= 0.0106957, ##0.01186957, #0.0106957,#0.01275565, #0.01069565, #0.01147826, #0.01186957, #0.01193478,   #0.012, 
+  beta_inj=0.0810,
+  beta_n=0.01057,
+  p_clear=0.25,   #0.4  #0.25 much more realistic (E.c.)
+  alpha= 0.0000958, 
+  theta=0.1678872, 
+  sigma_T=4.333333)
+
+N_total0 <- 26601751
+N_H0 <- 14950    
+N_L0 <- N_total0 - N_H0 
+S_H0 <- 12949                                                              
+C_H0 <- 451                                                                   
+I0_H0 <- 1550                                                                
+Tx_H0 <- 0
+T_H0 <- 0
+Ip_H0 <- 0
+S_L0 <- 26320934                                                             
+C_L0 <- 66467                                                                  
+I0_L0 <- 199400                                                             
+Tx_L0 <- 0
+T_L0 <- 0
+Ip_L0 <- 0
+
+state <- c(S_H=S_H0,C_H=C_H0,I0_H=I0_H0,Tx_H=Tx_H0,T_H=T_H0,Ip_H=Ip_H0, S_L=S_L0,C_L=C_L0,I0_L=I0_L0,Tx_L=Tx_L0,T_L=T_L0,Ip_L=Ip_L0)
+times <- seq(0,45,by=0.1)
+out <- deSolve::ode(y=state,times=times,func=masters_ode,parms=parameters,method="lsoda")
+out2 <- as.data.frame(out) 
+
+# MODEL OUTPUTS
+out2 <- out2 %>%
+  mutate(N_H=S_H+C_H+I0_H+Tx_H+T_H+Ip_H,
+    N_L=S_L+C_L+I0_L+Tx_L+T_L+Ip_L,
+    N_total=N_H+N_L,
+    pct_PWID=N_H/N_total*100,
+    
+     # Anti-HCV antibody prevalence
+    # Tx is antibody-positive because infection occurred before treatment.
+    pct_HCV_PWID=(C_H+I0_H+(Tx_H)+T_H+Ip_H)/N_H*100,
+    
+    pct_HCV_GP=(C_L+I0_L+Tx_L+T_L+Ip_L)/N_L*100,
+    
+    # Currently receiving treatment
+    pct_PWID_currently_treated=Tx_H/N_H*100,
+    
+    # Completed treatment or Sustained Virologic Response (SVR) achieved (aviremia) - this is an assumption based on typical treatment duration (informing the movement from Tx_H to T_H). there is not actually a seperate set of HCV tests that come specifically from 12-24 weeks after beginning the treatment regime. 
+    pct_PWID_treated=T_H/N_H*100,
+    
+    # Ever entered treatment
+    # Chose to include this as there is no estimation of treatment dropout. Model assumes all who start treatment go on to achieve SVR in the average duration of treatment. 
+    pct_PWID_ever_treated=(Tx_H+T_H+Ip_H)/N_H*100)
+
+out2<-out2 %>%
+  mutate(year=1995+time)
+
+out2 %>%
+  dplyr::filter(round(year,1) %in% c(1995,2000,2005,2010,2015,2020,2024,2030,2031)) %>%
+  dplyr::select(year,N_H,N_L,N_total)
+
+    out2 <- out2 %>%
+     mutate(deaths=
+      mu_S_H_t *S_H +
+      mu_C_H_t *C_H +
+      mu_I0_H_t *I0_H +
+      mu_Tx_H_t *Tx_H +
+      mu_T_H_t *T_H +
+      mu_Ip_H_t *Ip_H +
+      mu_S_L_t *S_L +
+      mu_C_L_t *C_L +
+      mu_I0_L_t *I0_L +
+      mu_Tx_L_t *Tx_L +
+      mu_T_L_t *T_L +
+      mu_Ip_L_t *Ip_L,
+        model_cdr = deaths / N_total)
+    out2 %>%
+  dplyr::filter(year %in%
+    c(1995,1998,2002,2005,2009,2012,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024)) %>%
+  dplyr::select(year,model_cdr) # to match it to the World Bank population estimates
+
+final_2023 <-out2[which.min(abs(out2$time - 28)),]  # 2023 OUTPUT
+final_outputs_2023 <- final_2023 %>%
+  dplyr::select(year,time,N_H,N_L,N_total,pct_PWID,
+    pct_HCV_PWID,pct_HCV_GP,
+    pct_PWID_currently_treated,
+    pct_PWID_treated,
+    pct_PWID_ever_treated)
+print(final_outputs_2023)
+
+ode_prev1 <- out2 %>%        # MODEL PREVALENCE
+  transmute(year,prev_H=(C_H + I0_H + Tx_H + T_H + Ip_H) / N_H, prev_L=(C_L + I0_L + Tx_L + T_L + Ip_L) / N_L)
+
+model_pwid <- ode_prev1 %>%
+  transmute(year, hcv_prev= prev_H * 100, source="PWID model")
+
+pwid_empirical <- data.frame(       # EMPIRICAL PWID DATA
+  year= c(2015, 2023),
+  prevalence= c(0.1737033, 0.1791341),
+  SE= c(0.009304215, 0.006974390)) %>%
+  mutate(hcv_prev= prevalence * 100,
+    ci_lower= (prevalence - 1.96 *SE) *100,
+    ci_upper= (prevalence + 1.96 *SE) *100,
+    source= "PWID empirical")
+
+ggplot()+
+  geom_errorbar(data= pwid_empirical, aes(x= year, ymin= ci_lower, ymax=ci_upper), width=0.20)+
+  geom_point(data= pwid_empirical, aes(x=year, y= hcv_prev), size=3)+
+  geom_line(data= pwid_empirical, aes(x=year, y= hcv_prev), linetype="dashed", linewidth=0.8)+
+  geom_line(data=model_pwid, aes( x= year,y= hcv_prev), linewidth=1.2)+
+  scale_x_continuous(limits= c(2010, 2026), breaks= seq(2010, 2025, by=1))+
+  scale_y_continuous("HCV antibody prevalence(%)")+
+  labs(title= "HCV Antibody Prevalence among PWID: Empirical evidence vs. Model Data", x="Year")+ theme_minimal(base_size=14)+ 
+  theme(axis.text.x=element_text(angle=90, vjust=0.5, hjust=1))
+
+ggplot(out2, aes(x= year, y=N_H))+    # PWID POPULATION (BASED ON MODEL)
+  geom_line(linewidth=1.2)+
+  labs(title= "Annual Modelled PWID Population in Kenya", x="Year",y="PWID population size")+ theme_minimal(base_size=14)
+
+ggplot(out2,aes(x= year, y= pct_PWID_ever_treated))+
+  geom_line(linewidth=1.2)+
+  labs(title= "PWID Ever Received HCV Treatment", x="Year", y="Ever treated(%)")+ theme_minimal(base_size=14)
+```
+
+
+
+
+
+
+
+
+
+
+---
+title: "Calibration Model for Compartmental Model 4.4" 
+author: "Jemima Baum"
+date: "2026-07-16"
+output:
+  word_document: default
+---
+ 
+
+
+# TAKE NOTE OF : 
+
+# THE FOI EQUATIONS DO NOT ACCOUNT FOR THE 5% OF THE INFECTIOUS POPULATION WITHIN THE TX COMPARTMENT
+# NEW MODEL, IN THAT: NO TIME-VARYING BETA'S;  INCLUDES CBR AND CDR ; INCLUDES TX COMPARTMENT 
+
+```{r cleanup_docx, include=FALSE}
+if (file.exists("Dissertation_Model_4_4_Tx.docx")) unlink("Dissertation_Model_4_4_Tx.docx")
+if (file.exists("Dissertation_Model_4_v5_Tx.docx")) unlink("Dissertation_Model_4_v5_Tx")
+```
+
+```{r libraries, include=FALSE}
+library(rstan)
+library(tidyverse)
+library(bayesplot)
+library(readxl)
+
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+knitr::opts_chunk$set(cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE)
+```
+
+# Note to self
+# Ran again with the adjusted HCV Model 4.4. (i.e. p_clear is back to = 0.3 or 0.25, and not an unrealistic 0.4.  Meaning beta_n and beta_inj have changed as a result) & I am questioning why we estimated phi (the flexibility parameter) I know we assumed that it is phi~exponential(2) and made it 10x that for the population estimate targets (since those are much softer evidence...) - but I have included it, as EC suggested. 
+
+
+#Stan model statement:
+```{r stan_model, echo=TRUE}
+unlink("HCV_Calibration_Tx_3")
+unlink("HCV_Calibration_Tx_v4.docx")
+unlink("Dissertation_Model_4_v5_Tx.docx")
+
+mod1_stat <- '
+functions {
+    real tau_fun_stan(real t,real tau_base) {
+    real year=1995+t;
+    if(year<2017) return(0.0);
+    if(year>=2023) return(tau_base);
+    return(tau_base*(year-2017)/5.0);}
+    
+    // KENYA CBR
+    real cbr_fun_stan(real year) {
+    if(year<=1995) return 40.831;
+    if(year<1996) return 40.831+(40.632-40.831)*(year-1995);
+    if(year<1997) return 40.632+(40.541-40.632)*(year-1996);
+    if(year<1998) return 40.541+(40.617-40.541)*(year-1997);
+    if(year<1999) return 40.617+(40.327-40.617)*(year-1998);
+    if(year<2000) return 40.327+(40.238-40.327)*(year-1999);
+    if(year<2001) return 40.238+(40.188-40.238)*(year-2000);
+    if(year<2002) return 40.188+(39.938-40.188)*(year-2001);
+    if(year<2003) return 39.938+(39.459-39.938)*(year-2002);
+    if(year<2004) return 39.459+(39.100-39.459)*(year-2003);
+    if(year<2005) return 39.100+(38.783-39.100)*(year-2004);
+    if(year<2006) return 38.783+(38.492-38.783)*(year-2005);
+    if(year<2007) return 38.492+(38.299-38.492)*(year-2006);
+    if(year<2008) return 38.299+(37.851-38.299)*(year-2007);
+    if(year<2009) return 37.851+(37.169-37.851)*(year-2008);
+    if(year<2010) return 37.169+(36.266-37.169)*(year-2009);
+    if(year<2011) return 36.266+(35.009-36.266)*(year-2010);
+    if(year<2012) return 35.009+(33.674-35.009)*(year-2011);
+    if(year<2013) return 33.674+(32.427-33.674)*(year-2012);
+    if(year<2014) return 32.427+(31.542-32.427)*(year-2013);
+    if(year<2015) return 31.542+(30.908-31.542)*(year-2014);
+    if(year<2016) return 30.908+(30.202-30.908)*(year-2015);
+    if(year<2017) return 30.202+(29.602-30.202)*(year-2016);
+    if(year<2018) return 29.602+(29.037-29.602)*(year-2017);
+    if(year<2019) return 29.037+(28.226-29.037)*(year-2018);
+    if(year<2020) return 28.226+(27.782-28.226)*(year-2019);
+    if(year<2021) return 27.782+(27.611-27.782)*(year-2020);
+    if(year<2022) return 27.611+(27.342-27.611)*(year-2021);
+    if(year<2023) return 27.342+(27.106-27.342)*(year-2022);
+    if(year<2024) return 27.106+(26.968-27.106)*(year-2023);
+    return 26.968;}
+
+  // KENYA CDR
+    real cdr_fun_stan(real year) {
+    if(year<=1995) return 10.292;
+    if(year<1996) return 10.292+(10.376-10.292)*(year-1995);
+    if(year<1997) return 10.376+(10.383-10.376)*(year-1996);
+    if(year<1998) return 10.383+(10.310-10.383)*(year-1997);
+    if(year<1999) return 10.310+(10.109-10.310)*(year-1998);
+    if(year<2000) return 10.109+(9.942-10.109)*(year-1999);
+    if(year<2001) return 9.942+(9.709-9.942)*(year-2000);
+    if(year<2002) return 9.709+(9.535-9.709)*(year-2001);
+    if(year<2003) return 9.535+(9.203-9.535)*(year-2002);
+    if(year<2004) return 9.203+(8.893-9.203)*(year-2003);
+    if(year<2005) return 8.893+(8.600-8.893)*(year-2004);
+    if(year<2006) return 8.600+(8.323-8.600)*(year-2005);
+    if(year<2007) return 8.323+(8.142-8.323)*(year-2006);
+    if(year<2008) return 8.142+(7.886-8.142)*(year-2007);
+    if(year<2009) return 7.886+(7.631-7.886)*(year-2008);
+    if(year<2010) return 7.631+(7.424-7.631)*(year-2009);
+    if(year<2011) return 7.424+(7.275-7.424)*(year-2010);
+    if(year<2012) return 7.275+(7.208-7.275)*(year-2011);
+    if(year<2013) return 7.208+(7.175-7.208)*(year-2012);
+    if(year<2014) return 7.175+(7.149-7.175)*(year-2013);
+    if(year<2015) return 7.149+(7.140-7.149)*(year-2014);
+    if(year<2016) return 7.140+(7.169-7.140)*(year-2015);
+    if(year<2017) return 7.169+(7.126-7.169)*(year-2016);
+    if(year<2018) return 7.126+(7.186-7.126)*(year-2017);
+    if(year<2019) return 7.186+(7.294-7.186)*(year-2018);
+    if(year<2020) return 7.294+(7.937-7.294)*(year-2019);
+    if(year<2021) return 7.937+(8.124-7.937)*(year-2020);
+    if(year<2022) return 8.124+(7.212-8.124)*(year-2021);
+    if(year<2023) return 7.212+(7.211-7.212)*(year-2022);
+    if(year<2024) return 7.211+(7.180-7.211)*(year-2023);
+    return 7.180;}
+    
+// ODE SYSTEM
+  vector HCV(real t,vector y,real beta_inj,real beta_n,real tau_base) {
+
+// STATE VARIABLES
+  real S_H=y[1]; real C_H=y[2]; real I0_H=y[3]; real Tx_H=y[4]; real T_H=y[5]; real Ip_H=y[6];
+  real S_L=y[7]; real C_L=y[8]; real I0_L=y[9]; real Tx_L=y[10]; real T_L=y[11]; real Ip_L=y[12];
+  vector[12] dy_dt;
+  
+  // POPULATION 
+    real N_H=S_H+C_H+I0_H+Tx_H+T_H+Ip_H;
+    real N_L=S_L+C_L+I0_L+Tx_L+T_L+Ip_L;
+    real N_total;
+    if(N_H<=0) N_H=1;
+    if(N_L<=0) N_L=1;
+    N_total=N_H+N_L;
+    
+    // TIME-VARYING PARAMETERS
+    real year=1995+t;
+    real cbr=cbr_fun_stan(year);
+    real cdr=cdr_fun_stan(year);
+    real tau_t=tau_fun_stan(t,tau_base);
+    real nu_t=(cbr/1000.0)*N_L;
+    real mu_target=cdr/1000.0;
+    real weighted_multiplier;
+    real mu_base;
+
+    // MORTALITY WEIGHTS
+    weighted_multiplier=(1.000*S_L+1.000*C_L+1.250*I0_L+1.250*Tx_L+1.250*T_L+1.125*Ip_L+2.500*S_H+2.500*C_H+3.125*I0_H+3.125*Tx_H+3.125*T_H+2.875*Ip_H)/N_total;
+    mu_base=mu_target/weighted_multiplier;
+
+    // STATE-SPECIFIC MORTALITY
+    real mu_S_L_t=1.000*mu_base; real mu_C_L_t=1.000*mu_base; real mu_I0_L_t=1.250*mu_base; real mu_Tx_L_t=1.250*mu_base; real mu_T_L_t=1.250*mu_base; real mu_Ip_L_t=1.125*mu_base;
+    real mu_S_H_t=2.500*mu_base; real mu_C_H_t=2.500*mu_base; real mu_I0_H_t=3.125*mu_base; real mu_Tx_H_t=3.125*mu_base; real mu_T_H_t=3.125*mu_base; real mu_Ip_H_t=2.875*mu_base;
+
+    // FOI
+    // FOI
+real beta_PWID=beta_n+beta_inj;
+real I_H=I0_H+0.05*Tx_H+Ip_H;
+real I_L=I0_L+0.05*Tx_L+Ip_L;
+
+real lambda_H=
+ beta_PWID*(I_H/N_H)+
+ beta_n*(I_L/N_L);
+
+real lambda_L=
+ beta_n*(I_H/N_H)+
+ beta_n*(I_L/N_L);
+ 
+ 
+    #//real beta_PWID=beta_n+beta_inj;
+    #//real lambda_L=beta_n*((I0_H+I0_L +0.5*(Tx_H+Tx_L) +Ip_H+Ip_L)/(N_H+N_L));
+    #//real lambda_H=(real lambda_L + beta_inj)*((I0_H+ (0.5*Tx_H) +Ip_H)/(N_H+N_L));
+
+    
+    // EPIDEMIOLOGICAL PARAMETERS (WERE FIXED)
+    real p_clear=0.25;
+    real alpha=0.0000958;
+    real theta=0.1678872;
+    real sigma_T=4.333333;
+    
+    dy_dt[1]=alpha*S_L-lambda_H*S_H-theta*S_H-mu_S_H_t*S_H;
+    dy_dt[2]=p_clear*lambda_H*S_H-(1-p_clear)*lambda_H*C_H-mu_C_H_t*C_H;
+    dy_dt[3]=(1-p_clear)*lambda_H*S_H+(1-p_clear)*lambda_H*C_H-tau_t*I0_H-mu_I0_H_t*I0_H;
+    dy_dt[4]=tau_t*I0_H-sigma_T*Tx_H-mu_Tx_H_t*Tx_H;
+    dy_dt[5]=sigma_T*Tx_H-lambda_H*T_H-mu_T_H_t*T_H+alpha*T_L-theta*T_H;
+    dy_dt[6]=lambda_H*T_H-tau_t*Ip_H-mu_Ip_H_t*Ip_H;
+ 
+    dy_dt[7]=nu_t-lambda_L*S_L+theta*S_H-alpha*S_L-mu_S_L_t*S_L;
+    dy_dt[8]=p_clear*lambda_L*S_L-(1-p_clear)*lambda_L*C_L-mu_C_L_t*C_L;
+    dy_dt[9]=(1-p_clear)*lambda_L*S_L+(1-p_clear)*lambda_L*C_L-tau_t*I0_L-mu_I0_L_t*I0_L;
+    dy_dt[10]=tau_t*I0_L-sigma_T*Tx_L-mu_Tx_L_t*Tx_L;
+    dy_dt[11]=sigma_T*Tx_L-lambda_L*T_L-mu_T_L_t*T_L+theta*T_H-alpha*T_L;
+    dy_dt[12]=lambda_L*T_L-tau_t*Ip_L-mu_Ip_L_t*Ip_L;
+    return dy_dt;}}
+
+data {
+  int<lower=1> n_obs;
+  int<lower=1> n_difeq;
+  real ts[n_obs];
+  array[4] real y;
+  array[2] real y_pop;
+  array[2] real N_H_target;
+  real t0;}
+
+//#parameters {
+ //# real<lower=1e-6> beta_inj;
+//#  real<lower=1e-6> beta_n;
+//#  real<lower=1e-6> tau_base;
+//#  // Statistical overdispersion parameter
+//#  real<lower=1e-6> phi;}
+  
+parameters {
+  real<lower=1e-6> beta_inj;
+  real<lower=1e-6> beta_n;
+  real<lower=1e-6> tau_base;
+  real<lower=1e-6> phi;}
+  
+transformed parameters {
+  array[n_obs] vector[n_difeq] y_hat;
+  vector<lower=0>[n_difeq] y_init;
+  real<lower=0> phi_pop=phi/100.0;
+
+  real N_total0=26601751;
+  real N_H0=14950;
+  real N_L0=N_total0-N_H0;
+
+  real S_H0=12949; real C_H0=451; real I0_H0=1550; real Tx_H0=0; real T_H0=0; real Ip_H0=0;
+  real S_L0=26320934; real C_L0=66467; real I0_L0=199400; real Tx_L0=0; real T_L0=0; real Ip_L0=0;
+  
+  // INITIAL STATE PARAMETERS
+  y_init[1]=S_H0; y_init[2]=C_H0; y_init[3]=I0_H0; y_init[4]=Tx_H0; y_init[5]=T_H0; y_init[6]=Ip_H0;
+  y_init[7]=S_L0; y_init[8]=C_L0; y_init[9]=I0_L0; y_init[10]=Tx_L0; y_init[11]=T_L0; y_init[12]=Ip_L0;
+
+  y_hat=ode_rk45(HCV,y_init,t0,ts,beta_inj,beta_n,tau_base);}
+  
+  model {
+  vector[4] mu;
+  vector[2] mu_pop;
+  real N_H_2020_mean;
+  real N_H_2024_mean;
+
+// Priors
+  beta_inj~normal(0.081,0.04);
+  beta_n~normal(0.01057,0.004);
+  tau_base~normal(0.020,0.010);
+  phi~exponential(2);
+ 
+  int t_idx_2009=140;
+  int t_idx_2015=200;
+  int t_idx_2016=210;
+  int t_idx_2023=280;
+  // PREVALENCE in the PWID
+  {real N_H_2015=y_hat[t_idx_2015][1]+y_hat[t_idx_2015][2]+y_hat[t_idx_2015][3]+y_hat[t_idx_2015][4]+y_hat[t_idx_2015][5]+y_hat[t_idx_2015][6];
+  real N_H_2023=y_hat[t_idx_2023][1]+y_hat[t_idx_2023][2]+y_hat[t_idx_2023][3]+y_hat[t_idx_2023][4]+y_hat[t_idx_2023][5]+y_hat[t_idx_2023][6];
+
+  mu[1]=fmax(1e-6,(y_hat[t_idx_2015][2]+y_hat[t_idx_2015][3]+y_hat[t_idx_2015][4]+y_hat[t_idx_2015][5]+y_hat[t_idx_2015][6])/N_H_2015);
+  mu[2]=fmax(1e-6,(y_hat[t_idx_2023][2]+y_hat[t_idx_2023][3]+y_hat[t_idx_2023][4]+y_hat[t_idx_2023][5]+y_hat[t_idx_2023][6])/N_H_2023);}
+
+  // PREVALENCE in the GP
+  {real N_L_2009=y_hat[t_idx_2009][7]+y_hat[t_idx_2009][8]+y_hat[t_idx_2009][9]+y_hat[t_idx_2009][10]+y_hat[t_idx_2009][11]+y_hat[t_idx_2009][12];
+  real N_L_2016=y_hat[t_idx_2016][7]+y_hat[t_idx_2016][8]+y_hat[t_idx_2016][9]+y_hat[t_idx_2016][10]+y_hat[t_idx_2016][11]+y_hat[t_idx_2016][12];
+
+  mu[3]=fmax(1e-6,(y_hat[t_idx_2009][8]+y_hat[t_idx_2009][9]+y_hat[t_idx_2009][10]+y_hat[t_idx_2009][11]+y_hat[t_idx_2009][12])/N_L_2009);
+  mu[4]=fmax(1e-6,(y_hat[t_idx_2016][8]+y_hat[t_idx_2016][9]+y_hat[t_idx_2016][10]+y_hat[t_idx_2016][11]+y_hat[t_idx_2016][12])/N_L_2016);}
+
+
+// PWID POPULATION SIZE TA
+N_H_2020_mean=0.0;
+for(i in 250:255)
+  N_H_2020_mean+=y_hat[i][1]+y_hat[i][2]+y_hat[i][3]+y_hat[i][4]+y_hat[i][5]+y_hat[i][6];
+N_H_2020_mean=N_H_2020_mean/6.0;
+
+N_H_2024_mean=0.0;
+for(i in 290:299)
+  N_H_2024_mean+=y_hat[i][1]+y_hat[i][2]+y_hat[i][3]+y_hat[i][4]+y_hat[i][5]+y_hat[i][6];
+N_H_2024_mean=N_H_2024_mean/10.0;
+
+mu_pop[1]=fmax(1e-6,N_H_2020_mean/N_H_target[1]);
+mu_pop[2]=fmax(1e-6,N_H_2024_mean/N_H_target[2]);
+
+// HCV PREVALENCE LIKELIHOOD
+y~gamma(mu*phi,phi);
+
+// PWID POPULATION SIZE LIKELIHOOD
+y_pop~gamma(mu_pop*phi_pop,phi_pop);}
+'
+
+
+# Rename model here #
+m <- stan_model(model_code=mod1_stat, model_name="Tx_v71_Tx_HCV_Calibration_Tx__Final_v5_Tx")
+```
+
+```{r load_data, echo=TRUE}
+hepc_data<-list(n_obs=360,n_difeq=12,t0=0,ts=seq(0.1,36,by=0.1),y=c(
+    0.1737033, # prevalence in PWID in 2015
+    0.1791341, # prevalence in PWID in 2023 
+    0.0108, # prevalence in GP in 2009 
+    0.0326), # prevalence in GP in 2016
+  y_pop=c(1.0, # 2020 population target (PWID)
+    1.0  ), # 2024 population target (PWID)
+  N_H_target=c(27056, # 2020 population estimate (PWID)
+    30641)) # 2024 population estimate (PWID)
+```
+
+```{r NUTS_fit, echo=TRUE}
+parameters_stan <- c("beta_inj","beta_n","tau_base","phi")
+
+parameters_stan<-c("beta_inj","beta_n","tau_base","phi")
+ini<-function(){list(beta_inj=0.092,beta_n=0.012,tau_base=0.020,phi=100)}
+nuts_fit <- sampling(m,data=hepc_data,pars=parameters_stan,init=ini,
+                     chains=4,cores=1,iter=1500,warmup=500,thin=1,seed=4321)
+print(nuts_fit)
+print(summary(nuts_fit,pars=parameters_stan)$summary)
+save.image(file="My_NUTS_detSI_Tx_v71__FinalTx.RData")
+```
+
+
+# Output #
+
+
+```{r}
+parameters_plot <- c("beta_inj","beta_n","tau_base")
+chain_scale <- function(){
+  ggplot2::scale_colour_default(name="Markov Chain Number", breaks=c("1","2","3","4"), labels=c("Chain 1","Chain 2","Chain 3","Chain 4")) }
+
+parameter_labels <- c(
+  beta_inj= "Injecting transmission parameter (β_inj)",
+  beta_n= "Non-injecting transmission parameter (β_n)",
+  tau_base= "Treatment initiation rate (τ)")
+
+nuts_fit_summary <- summary(nuts_fit,pars=parameters_plot)
+print(nuts_fit_summary,scientific=FALSE,digits=4)
+
+trace_plot <- traceplot(nuts_fit, pars=parameters_plot, inc_warmup=TRUE, nrow=3)+
+  ggplot2::facet_wrap(~parameter, nrow=3,scales="free_y", labeller=ggplot2::as_labeller(parameter_labels))+
+  ggplot2::scale_colour_discrete(name="Markov Chain Number", labels=c("Chain 1","Chain 2","Chain 3","Chain 4"))+ggplot2::labs(title="Markov chain trace plots for calibration of the model parameters",
+    caption=paste("Each line represents one of four Markov chain.The grey-shaded area indicates the calibration warm-up \nperiod. Stable, overlapping trajectories with no distinct trends indicate satisfactory convergence."))
+print(trace_plot)
+
+
+pairs(
+  as.matrix(nuts_fit,pars=parameters_plot),
+  labels=c("Injecting transmission\nparameter (β_inj)",
+    "Non-injecting transmission\nparameter (β_n)",
+    "Treatment initiation rate (τ)"), cex.labels=1.2, font.labels=2,
+  main="Pairwise posterior relationships among calibrated HCV model parameters") mtext(paste("Points represent joint posterior draws after warm-up. Concentrated or sloped patterns within panels indicate posterior dependence."), side=1, outer=TRUE, line=-1, cex=0.8)
+
+
+dens_plot <- stan_dens(nuts_fit,pars=parameters_plot,separate_chains=TRUE) +
+  ggplot2::facet_wrap(~parameter,nrow=3,scales="free",labeller=ggplot2::as_labeller(parameter_labels)) + ggplot2::scale_colour_discrete(name="Markov Chain Number",labels=c("Chain 1","Chain 2","Chain 3","Chain 4")) +
+  ggplot2::labs(title="Posterior distributions of calibrated model parameters",caption=paste("Curves show the estimated posterior density for each Markov chain after warm-up."))
+print(dens_plot)
+```
+
+# output #
+
+Get the estimated mean, standard error of the mean, standard deviation, percentiles, effective sample size and $\hat{R}$ statistic for each parameter. The stanfit object can also interface with some R commands like summary so we can inspect specific parameters of interest.
+```{r NUTS_summary, echo=TRUE}
+# summary + trace plots for key parameters
+nuts_fit_summary <- summary(nuts_fit,pars=parameters_plot)
+print(nuts_fit_summary, scientific=FALSE, digits=4)
+# this is where we find the results we want: the estimated values of beta
+
+# Markov chain trace plots (time series plots of the Markov chains - inc_warmup = TRUE shows the warmup phase traces, which helps diagnose adaptation issues)
+traceplot(nuts_fit, pars = parameters_plot, labels=c("Injecting transmission parameter  (β_inj)","Non-injecting \ntransmission parameter  (β_n)","Treatment initiation rate (τ)"), inc_warmup=TRUE, nrow=3)
+print(trace_plot)
+
+trace_plot <- traceplot(nuts_fit,pars=parameters_plot,inc_warmup=TRUE,nrow=3)
+trace_plot <- trace_plot + ggplot2::facet_wrap(~parameter,nrow=3,scales="free_y",labeller=ggplot2::as_labeller(parameter_labels))
+
+print(trace_plot)
+# The trace plots show the Markov chains over iterations: in our example, after the warm‑up period (shaded region), the chains mix rapidly and hover around a stable region, with no visible trends or drifts. Different chains (different colours) overlap heavily and explore the same range, another sign that they have converged to the same posterior distribution. In combination with R≈1 and large effective sample sizes, these plots suggest no obvious convergence problems for this model.
+```
+
+# Output #
+
+```{r}
+# Extract the four chain colours used by the posterior density plot
+chain_colours <- unique(unlist(lapply(ggplot2::ggplot_build(dens_plot)$data,
+    function(x) if("colour" %in% names(x)) x$colour else NULL)))
+
+chain_colours <- chain_colours[!is.na(chain_colours)]
+chain_colours <- chain_colours[1:4]
+names(chain_colours) <- c("1","2","3","4")
+
+trace_plot <- traceplot(nuts_fit,pars=parameters_plot,inc_warmup=TRUE,nrow=3)+
+  ggplot2::facet_wrap(~parameter, nrow=3, scales="free_y", labeller=ggplot2::as_labeller(parameter_labels)) +
+  ggplot2::scale_colour_(name="Markov Chain Number", labels=c("Chain 1","Chain 2","Chain 3","Chain 4"))+
+  ggplot2::labs(title="Markov chain trace plots for calibrated model parameters",
+    caption=paste("Each line represents one of four Markov chains.The grey area indicates the calibration's warm-up \nperiod. Stable and overlapping trajectories with no visible trends indicate satisfactory convergence during calibration."))
+
+print(trace_plot)
+```
+
+# Output # 
+
+
+Using a pairs plot we can make a graphical representation and analyse the inferred posterior distribution.
+```{r NUTS_summary2, echo=TRUE}
+# Geometry diagnostics  , pairs plot + densities
+print(nuts_fit)
+print(nuts_fit_summary)
+print(dim(as.matrix(nuts_fit,pars=parameters_plot)))
+#pairs(as.matrix(nuts_fit,pars=parameters_plot), labels=c("Injecting transmission\n parameter  (β_inj)","Non-injecting transmission \nparameter  (β_n)","Treatment initiation rate (τ)"), cex.labels=1.2,font.labels=2)
+
+pairs(as.matrix(nuts_fit,pars=parameters_plot), labels=c("Injecting transmission\nparameter (β_inj)","Non-injecting transmission\nparameter (β_n)", "Treatment initiation rate (τ)"),cex.labels=1.2,font.labels=2)
+
+# Posterior density
+dens_plot <- stan_dens(nuts_fit,pars = parameters_plot,separate_chains = TRUE)
+
+dens_plot <- dens_plot +ggplot2::facet_wrap(~parameter,nrow = 3,scales = "free",labeller = ggplot2::as_labeller(parameter_labels))
+print(dens_plot)
+```
+
+# Output #
+
+
+```{r}
+post_scenarios<-as.data.frame(as.matrix(nuts_fit,pars=c("beta_inj","beta_n","tau_base")))
+write.csv(post_scenarios,"HCV_posterior_draws_v71.csv",row.names=FALSE)
+```
+
+
+
+```{r}
+parameters_plot <- c("beta_inj","beta_n","tau_base")
+
+parameter_labels <- c(
+  beta_inj="Injecting transmission parameter (β_inj)",
+  beta_n="Non-injecting transmission parameter (β_n)",
+  tau_base="Treatment initiation rate (τ)")
+
+chain_labels <- c(
+  "1"="Chain 1",
+  "2"="Chain 2",
+  "3"="Chain 3",
+  "4"="Chain 4")
+
+## Using ggplot's default colours 
+chain_colours <- scales::hue_pal()(4)
+names(chain_colours) <- c("1","2","3","4")
+```
+
+```{r}
+nuts_fit_summary <- summary(nuts_fit,pars=parameters_plot)
+print(nuts_fit_summary,scientific=FALSE,digits=4)
+
+trace_plot <- traceplot(nuts_fit, pars=parameters_plot, inc_warmup=TRUE, nrow=3) +
+  ggplot2::facet_wrap(~parameter, nrow=3, scales="free_y", labeller=ggplot2::as_labeller(parameter_labels)) +
+  ggplot2::scale_colour_manual(name="Markov Chain number",values=chain_colours, breaks=c("1","2","3","4"), labels=chain_labels) 
+
+print(trace_plot)
+
+post_array <- as.array(nuts_fit, pars=parameters_plot)
+
+n_iter <- dim(post_array)[1]
+n_chain <- dim(post_array)[2]
+
+pairs_matrix <- do.call(rbind, lapply(seq_len(n_chain),function(ch){  post_array[,ch,]}))
+
+chain_id <- rep(seq_len(n_chain),each=n_iter)
+
+pairs(pairs_matrix,labels=c(
+    "Injecting transmission\nparameter (β_inj)",
+    "Non-injecting transmission\nparameter (β_n)",
+    "Treatment initiation rate (τ)"),
+  col=adjustcolor(chain_colours[as.character(chain_id)], alpha.f=0.35), pch=16, cex=0.45, cex.labels=1.2, font.labels=2)
+
+legend("topright", legend=c("Chain 1","Chain 2","Chain 3","Chain 4"), col=chain_colours, pch=16, title="Markov Chain Number", bty="n")
+
+
+dens_plot <- stan_dens(nuts_fit, pars=parameters_plot, separate_chains=TRUE) +
+  ggplot2::facet_wrap(~parameter, nrow=3, scales="free", labeller=ggplot2::as_labeller(parameter_labels)) +
+  ggplot2::scale_colour_manual(name="Markov Chain Number", values=chain_colours, breaks=c("1","2","3","4"), labels=chain_labels) +
+  ggplot2::scale_fill_manual(name="Markov Chain Number", values=chain_colours, breaks=c("1","2","3","4"))
+print(dens_plot)
+```
+
+# Output #
+
+```{r}
+nuts_fit_summary <- summary(nuts_fit,pars=parameters_plot)
+print(nuts_fit_summary,scientific=FALSE,digits=4)
+
+trace_plot <- traceplot(nuts_fit, pars=parameters_plot, inc_warmup=TRUE, nrow=3) +
+  ggplot2::facet_wrap(~parameter,nrow=3,scales="free_y",labeller=ggplot2::as_labeller(parameter_labels) +
+  ggplot2::scale_colour_manual(name="Markov Chain Number", values=chain_colours, breaks=c("1","2","3","4"),labels=chain_labels)+
+  ggplot2::labs(x="Markov Chain Monte Carlo iteration", y="Parameter value")+
+  ggplot2::theme(axis.title.x=ggplot2::element_text(face="plain"), axis.title.y=ggplot2::element_text(face="plain")))
+print(trace_plot)
+
+post_array <- as.array(nuts_fit, pars=parameters_plot)
+
+n_iter <- dim(post_array)[1]
+n_chain <- dim(post_array)[2]
+
+pairs_matrix <- do.call(rbind,lapply(seq_len(n_chain),function(ch){post_array[,ch,]}))
+
+chain_id <- rep(seq_len(n_chain),each=n_iter)
+par(oma=c(4,4,1,1))
+
+pairs(pairs_matrix, labels=c("Injecting transmission\nparameter (β_inj)","Non-injecting transmission\nparameter (β_n)","Treatment initiation rate (τ)"),
+col=adjustcolor(chain_colours[as.character(chain_id)],alpha.f=0.35),pch=16,cex=0.45,cex.labels=1.2,font.labels=2)
+
+legend("topright",legend=c("Chain 1","Chain 2","Chain 3","Chain 4"),col=chain_colours,pch=16,title="Markov Chain number",bty="n")
+mtext("Posterior value", side=1,outer=TRUE,line=2)
+mtext("Posterior value", side=2,outer=TRUE,line=2)
+
+
+dens_plot <- stan_dens(nuts_fit, pars=parameters_plot, separate_chains=TRUE)+
+  ggplot2::facet_wrap(~parameter, nrow=3, scales="free", labeller=ggplot2::as_labeller(parameter_labels)) +
+  ggplot2::scale_colour_manual(name="Markov Chain number", values=chain_colours, breaks=c("1","2","3","4"), labels=chain_labels) +
+  ggplot2::scale_fill_manual(name="Markov Chain number", values=chain_colours, breaks=c("1","2","3","4"), labels=chain_labels) +
+  
+  ggplot2::labs(x="Posterior parameter value",y="Posterior density")+
+  ggplot2::theme(axis.title.x=ggplot2::element_text(face="plain"), axis.title.y=ggplot2::element_text(face="plain",angle=90))
+print(dens_plot)
+```
+
+# Output #
+
+
+
+
+
+
+
+
+
+```{r load_Tb_data, echo = TRUE}
+# Modify data into a form suitable for Stan
+hepc_data = list( n_obs=50,
+                y=c(0.4,0.005), # this is the data we are fitting to. 0.4 is the prevalence in PWID, 0.005 in the GP (made up numbers)
+                n_difeq = 4,
+                t0 = 0,
+                ts = 1:50)
+```
+
+```{r NUTS_fit, echo=TRUE}
+# Specify parameters to monitor
+# Sampling from the parameters using Hamilton Monte Carlo NUTS
+parameters = c("beta_inj", "beta_n", "phi", "y_hat")
+
+n_chains=4
+n_warmups=200
+n_iter=1200
+n_thin=10
+set.seed(1234)
+
+# Set initial values:
+ini = function(){list(beta_inj=0.35, beta_n=0.0001)}
+
+test = sampling(m, data= hepc_data, init= ini, pars= parameters, chains = 1, iter = 10, seed=1234)
+
+time.start_nuts <- Sys.time()
+nuts_fit = sampling(m, data = hepc_data, pars = parameters, init = ini, chains = n_chains, warmup = n_warmups, iter = n_iter, thin=n_thin, seed=4321)
+time.end_nuts <- Sys.time()
+duration_nuts<- time.end_nuts - time.start_nuts
+
+save.image(file='NUTS_detSI.RData')
+```
+
+Get the estimated mean, standard error of the mean, standard deviation, percentiles, effective sample size and $\hat{R}$ statistic for each parameter. The stanfit object can also interface with some R commands like summary so we can inspect specific parameters of interest.
+
+```{r NUTS_summary, echo=TRUE}
+# Key parameters only
+nuts_fit_summary <- summary(nuts_fit, pars = c("lp__", "beta_inj", "beta_n", "phi"))$summary # this is where we find the results we want: the estimated values of beta
+print(nuts_fit_summary,scientific=FALSE,digits=4)
+
+# Markov chain traceplots (time series plots of the Markov chains - inc_warmup = TRUE shows the warmup/burnin phase traces, which helps diagnose adaptation issues)
+traceplot(nuts_fit, pars = c("lp__", "beta_inj", "beta_n", "phi"), inc_warmup=TRUE, nrow = 2)
+
+
+# The trace plots show the Markov chains over iterations: in our example, after the warm‑up period (shaded region), the chains mix rapidly and hover around a stable region, with no visible trends or drifts. Different chains (different colours) overlap heavily and explore the same range, another sign that they have converged to the same posterior distribution. In combination with R≈1 and large effective sample sizes, these plots suggest no obvious convergence problems for this model.
+```
+
+Using a pairs plot we can make a graphical representation and analyse the inferred posterior distribution.
+
+```{r diagnostics, echo=TRUE}
+# Geometry diagnostics
+pairs(nuts_fit, pars = c("beta_inj", "beta_n", "phi", "lp__"), labels = c("beta_inj", "beta_n", "phi", "lp__"), 
+      cex.labels=1.5, font.labels=9, condition = "accept_stat__")
+#In our example, the pairs plot shows smooth, roughly elliptical clouds rather than narrow ridges or banana shapes, which suggests no severe non-identifiability between parameters. There is some expected correlation between β and γ, and between S₀ and β/γ, but nothing extreme since the cloud is thick rather than a tight line, which is what we want. There are no obvious separate clusters or strange tail behaviour, so the sampler appears to explore a single connected posterior mode.
+
+# Posterior densities
+stan_dens(nuts_fit, pars = c("lp__", "beta_inj", "beta_n", "phi"), separate_chains = TRUE)
+# Each panel shows the posterior density of a parameter, with different colours for each chain. In our example, the coloured areas lie almost exactly on top of each other, which is what we expect if the chains have mixed well and are sampling from the same distribution.
+```
+
+
+
+
+
+
+# Scenario analyses 
+
+# Need to add the commented code for the Posterior fit (Figure 2) and Projection plot (Figure 3) and Figure 4
+
+```{r}
+getwd()
+list.files(pattern="My_NUTS")
+```
+
+
+```{r}
+library(rstan);library(deSolve);library(dplyr);library(tidyr);library(ggplot2)
+
+post<-post_scenarios
+
+set.seed(4321)
+nd<-min(1000,nrow(post))
+post<-post[sample(nrow(post),nd),]
+post$draw<-seq_len(nrow(post))   # code set to use all 4000 posterior draws from the calibration (calibration had 1000 post-warm-up draws and implemented 4 chains - therefore it outputted 4000 posterior draws)
+```
+
+```{r}
+dim(post_scenarios)
+head(post_scenarios)
+summary(post_scenarios)
+```
+
+
+```{r}
+tau_fun<-function(t,tau_base){
+ year<-1995+t
+ if(year<2017)return(0)
+ if(year>=2023)return(tau_base)
+ tau_base*(year-2017)/5
+}
+
+kenya_cbr<-c(
+`1995`=40.831,`1996`=40.632,`1997`=40.541,`1998`=40.617,`1999`=40.327,
+`2000`=40.238,`2001`=40.188,`2002`=39.938,`2003`=39.459,`2004`=39.100,
+`2005`=38.783,`2006`=38.492,`2007`=38.299,`2008`=37.851,`2009`=37.169,
+`2010`=36.266,`2011`=35.009,`2012`=33.674,`2013`=32.427,`2014`=31.542,
+`2015`=30.908,`2016`=30.202,`2017`=29.602,`2018`=29.037,`2019`=28.226,
+`2020`=27.782,`2021`=27.611,`2022`=27.342,`2023`=27.106,`2024`=26.968)
+
+nu_fun<-function(t,N_L){
+ year<-1995+t
+ cbr<-approx(as.numeric(names(kenya_cbr)),kenya_cbr,xout=year,rule=2)$y
+ cbr/1000*N_L
+}
+
+kenya_cdr<-c(
+`1995`=10.292,`1996`=10.376,`1997`=10.383,`1998`=10.310,`1999`=10.109,
+`2000`=9.942,`2001`=9.709,`2002`=9.535,`2003`=9.203,`2004`=8.893,
+`2005`=8.600,`2006`=8.323,`2007`=8.142,`2008`=7.886,`2009`=7.631,
+`2010`=7.424,`2011`=7.275,`2012`=7.208,`2013`=7.175,`2014`=7.149,
+`2015`=7.140,`2016`=7.169,`2017`=7.126,`2018`=7.186,`2019`=7.294,
+`2020`=7.937,`2021`=8.124,`2022`=7.212,`2023`=7.211,`2024`=7.180)
+
+mu_fun<-function(t){
+ year<-1995+t
+ approx(as.numeric(names(kenya_cdr)),kenya_cdr,xout=year,rule=2)$y/1000
+}
+```
+
+```{r}
+masters_ode<-function(t,state,parameters){
+ with(as.list(c(state,parameters)),{
+  N_H<-S_H+C_H+I0_H+Tx_H+T_H+Ip_H
+  N_L<-S_L+C_L+I0_L+Tx_L+T_L+Ip_L
+  if(N_H<=0)N_H<-1
+  if(N_L<=0)N_L<-1
+  N_total<-N_H+N_L
+
+  tau_t<-tau_fun(t,tau_base)
+  nu_t<-nu_fun(t,N_L)
+  mu_target<-mu_fun(t)
+
+  weighted_multiplier<-(
+   1*S_L+1*C_L+1.25*I0_L+1.25*Tx_L+1.25*T_L+1.125*Ip_L+
+   2.5*S_H+2.5*C_H+3.125*I0_H+3.125*Tx_H+3.125*T_H+2.875*Ip_H
+  )/N_total
+
+  mu_base<-mu_target/weighted_multiplier
+
+  mu_S_L_t<-mu_base;mu_C_L_t<-mu_base
+  mu_I0_L_t<-1.25*mu_base;mu_Tx_L_t<-1.25*mu_base;mu_T_L_t<-1.25*mu_base
+  mu_Ip_L_t<-1.125*mu_base
+  mu_S_H_t<-2.5*mu_base;mu_C_H_t<-2.5*mu_base
+  mu_I0_H_t<-3.125*mu_base;mu_Tx_H_t<-3.125*mu_base;mu_T_H_t<-3.125*mu_base
+  mu_Ip_H_t<-2.875*mu_base
+
+  lambda_H<-(beta_n+beta_inj)*(I0_H+Ip_H)/N_H+beta_n*(I0_L+Ip_L)/N_L
+  lambda_L<-beta_n*(I0_H+Ip_H)/N_H+beta_n*(I0_L+Ip_L)/N_L
+
+  dS_H<-alpha*S_L-lambda_H*S_H-theta*S_H-mu_S_H_t*S_H
+  dC_H<-p_clear*lambda_H*S_H-(1-p_clear)*lambda_H*C_H-mu_C_H_t*C_H
+  dI0_H<-(1-p_clear)*lambda_H*(S_H+C_H)-tau_t*I0_H-mu_I0_H_t*I0_H
+  dTx_H<-tau_t*I0_H-sigma_T*Tx_H-mu_Tx_H_t*Tx_H
+  dT_H<-sigma_T*Tx_H-lambda_H*T_H-mu_T_H_t*T_H+alpha*T_L-theta*T_H
+  dIp_H<-lambda_H*T_H-tau_t*Ip_H-mu_Ip_H_t*Ip_H
+
+  dS_L<-nu_t-lambda_L*S_L+theta*S_H-alpha*S_L-mu_S_L_t*S_L
+  dC_L<-p_clear*lambda_L*S_L-(1-p_clear)*lambda_L*C_L-mu_C_L_t*C_L
+  dI0_L<-(1-p_clear)*lambda_L*(S_L+C_L)-tau_t*I0_L-mu_I0_L_t*I0_L
+  dTx_L<-tau_t*I0_L-sigma_T*Tx_L-mu_Tx_L_t*Tx_L
+  dT_L<-sigma_T*Tx_L-lambda_L*T_L-mu_T_L_t*T_L+theta*T_H-alpha*T_L
+  dIp_L<-lambda_L*T_L-tau_t*Ip_L-mu_Ip_L_t*Ip_L
+
+  inc_chronic_H<-(1-p_clear)*lambda_H*(S_H+C_H)+lambda_H*T_H
+  inc_chronic_L<-(1-p_clear)*lambda_L*(S_L+C_L)+lambda_L*T_L
+
+  list(c(dS_H,dC_H,dI0_H,dTx_H,dT_H,dIp_H,
+         dS_L,dC_L,dI0_L,dTx_L,dT_L,dIp_L),
+       tau_t=tau_t,lambda_H=lambda_H,lambda_L=lambda_L,
+       mu_base=mu_base,mu_target=mu_target,
+       weighted_multiplier=weighted_multiplier,
+       inc_chronic_H=inc_chronic_H,inc_chronic_L=inc_chronic_L)
+ })
+}
+```
+
+```{r}
+state<-c(
+ S_H=12949,C_H=451,I0_H=1550,Tx_H=0,T_H=0,Ip_H=0,
+ S_L=26320934,C_L=66467,I0_L=199400,Tx_L=0,T_L=0,Ip_L=0)
+
+historical_times<-seq(0,30,.1)
+projection_times<-seq(30,35,.1)
+
+sc<-data.frame(
+ scenario=c(
+  "Status quo",
+  "20% Reduced Injecting Transmission (beta_inj)",
+  "50% Reduced Injecting Transmission (beta_inj)",
+  "80% Reduced Injecting Transmission (beta_inj)",
+  "1.5x Treatment Initiation",
+  "2x Treatment Initiation",
+  "Combined 50% Reduced Injecting Transmission (beta_inj) & 1.5x Treatment Initiation",  
+  "Combined 80% Reduced Injecting Transmission (beta_inj) & 2x Treatment Initiation"),
+ 
+ 
+ beta_inj_scale=c(1,.8,.5,.2,1,1,.5,.2),
+ tau_scale=c(1,1,1,1,1.5,2,1.5,2))
+
+```
+
+
+
+
+
